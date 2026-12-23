@@ -6,6 +6,7 @@ import {
   backlink,
   cleanText,
   escapeMdHeader,
+  formatMarkdownTitle,
   resolveDedup,
   splitCardLinks,
   splitTagsFromComment,
@@ -44,7 +45,7 @@ function emitComment(
   const parts = comment.split("\n");
   for (let i = 0; i < parts.length; i++) {
     const suffix = trailingLink && i === parts.length - 1 ? `  ${trailingLink}` : "";
-    lines.push(`${indent}> ${escapeMdHeader(parts[i])}${suffix}`);
+    lines.push(`${indent}> ${escapeMdHeader(parts[i])}${suffix}`.trimEnd());
   }
 }
 
@@ -121,8 +122,8 @@ export function renderMindmapNode(
   const useHeading = headText !== null && !forceList && level <= headingLevels;
 
   if (useHeading && headText) {
-    lines.push("");
-    lines.push(`${"#".repeat(level + 1)} ${escapeMdHeader(headText)}  ${bl}`);
+    if (lines.length && lines[lines.length - 1]) lines.push("");
+    lines.push(`${"#".repeat(level)} ${formatMarkdownTitle(headText)}  ${bl}`);
     lines.push("");
     if (excerptBody) emitExcerpt(excerptBody, lines, "");
     if (imagePath) {
@@ -140,7 +141,7 @@ export function renderMindmapNode(
     const bodyIndent = "  ".repeat(Math.max(0, listDepth) + 1);
     const slots: string[] = [];
     if (headText) {
-      lines.push(`${bullet}**${escapeMdHeader(headText)}**  ${bl}`);
+      lines.push(`${bullet}**${formatMarkdownTitle(headText)}**  ${bl}`);
       if (excerptBody) emitExcerpt(excerptBody, lines, bodyIndent);
       if (imagePath) {
         const alt = ctx.imageWidth > 0 ? `|${ctx.imageWidth}` : "";

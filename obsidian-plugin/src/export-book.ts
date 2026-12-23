@@ -2,6 +2,7 @@
  * --by-book 按书聚合导出。
  */
 
+import { chapterGroups } from "./chapters";
 import { Vault } from "obsidian";
 import { extractPaintHash, type MarginDb, type AppVersion, type BookSourceInfo } from "./db";
 import { extractCover, resolveBookSourcePath } from "./cover";
@@ -18,6 +19,8 @@ import {
   isKept,
   nsDateToDate,
   nsDateToIso,
+  formatMarkdownTitle,
+  renderDocument,
   renderFrontmatter,
   renderNoteWeread,
   sanitizeFilename,
@@ -183,7 +186,7 @@ export async function exportBook(
   }
 
   const extraPerNode = new Map<string, [string, string][]>();
-  const standalone: [string, BookNoteRow][] = [];
+  let standalone: [string, BookNoteRow][] = [];
   const mainKeysLoose = new Map<string, Note>();
 
   for (const tn of walkTree(roots)) {
@@ -319,6 +322,18 @@ export async function exportBook(
 
   const stats: RenderStats = { noteCount: 0, imageCount: 0, skippedAi: 0, skippedEmpty: 0 };
   const mainBody: string[] = [];
+  const byId = new Map(allImageNotes.filter(hasRealContent).map((n) => [n.ZNOTEID, n]));
+  const groups = await chapterGroups(md5List, sourceInfos, rows, [...byId.values()]);
+  if (groups.length) {
+    const grouped = new Set(groups.flatMap(([, , ids]) => ids));
+    const remaining = (nodes: TreeNode[]): TreeNode[] => nodes.flatMap(({note, children}) => {
+      const kept = remaining(children);
+      if (grouped.has(note.ZNOTEID)) return kept;
+      return kept.length || hasRealContent(note) ? [{ note, children: kept }] : [];
+    });
+    roots = remaining(roots);
+    standalone = standalone.filter(([, n]) => !grouped.has(n.ZNOTEID));
+  }
   const isFlatBook = roots.length > 0 && roots.every((r) => !r.children.length);
 
   if (isFlatBook) {
@@ -338,6 +353,18 @@ export async function exportBook(
     }
   }
 
+  for (const [level, heading, ids] of groups) {
+    const section: string[] = [];
+    for (const id of ids) {
+      const note = byId.get(id);
+      if (note) renderFlatBookNote(note, ctx, section, stats, extraPerNode);
+    }
+    if (section.length) {
+      if (heading !== title) mainBody.push(`${"#".repeat(level)} ${formatMarkdownTitle(heading)}`, "");
+      mainBody.push(...section);
+    }
+  }
+
   const standaloneBody: string[] = [];
   if (standalone.length) {
     const byOther = new Map<string, BookNoteRow[]>();
@@ -346,7 +373,7 @@ export async function exportBook(
       byOther.get(ttitle)!.push(r);
     }
     for (const ttitle of [...byOther.keys()].sort()) {
-      standaloneBody.push(`## 📍 ${ttitle}`, "");
+      standaloneBody.push(`## 📍 ${formatMarkdownTitle(ttitle)}`, "");
       const ns = (byOther.get(ttitle) || []).sort((a, b) => {
         const pa = a.ZSTARTPAGE ?? 0;
         const pb = b.ZSTARTPAGE ?? 0;
@@ -440,17 +467,13 @@ export async function exportBook(
   fm.marginnote = mainTid ? `${appVer.urlScheme}://notebook/${mainTid}` : undefined;
   fm.source = appVer.appName;
 
-  const bodyLines: string[] = [];
-  if (mainBody.some((l) => l.trim())) {
-    bodyLines.push("# 高亮划线", "", ...mainBody);
-  }
+  const bodyLines = mainBody;
   if (standaloneBody.length) {
-    if (bodyLines.length) bodyLines.push("");
+    if (bodyLines.length && bodyLines[bodyLines.length - 1]) bodyLines.push("");
     bodyLines.push("# 其它 Topic 的补充笔记", "", ...standaloneBody);
   }
 
-  const content =
-    `${renderFrontmatter(fm)}\n\n# ${title}\n\n${bodyLines.join("\n").replace(/\n+$/, "")}\n`;
+  const content = renderDocument(renderFrontmatter(fm), bodyLines);
   const changed = await writeIfChanged(state.vault, filePath, content);
   if (changed) state.written += 1;
   else state.unchanged += 1;

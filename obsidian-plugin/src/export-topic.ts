@@ -9,6 +9,7 @@ import {
   isKept,
   nsDateToDate,
   nsDateToIso,
+  renderDocument,
   renderFrontmatter,
   renderNoteWeread,
   sanitizeFilename,
@@ -214,22 +215,6 @@ async function exportOneTopic(
     }
   }
 
-  const headLines = isMindmap && useMindmapTree
-    ? [
-        `# ${title}`,
-        "",
-        "> [!info]+ 笔记本元信息",
-        `> - 类型：🧠 思维导图`,
-        bookTitles.length ? `> - 关联书籍：${bookTitles.map((t) => `《${t}》`).join("、")}` : "",
-        authors.length ? `> - 作者：${authors.join("、")}` : "",
-        `> - 笔记数：${stats.noteCount}（图片 ${stats.imageCount}）`,
-        `> - MarginNote 链接：[在 ${appVer.appName} 中打开](${appVer.urlScheme}://notebook/${topic.ZTOPICID})`,
-        "",
-        "## 📝 笔记内容",
-        "",
-      ].filter((l) => l !== "")
-    : [`# ${title}`, "", "# 高亮划线", ""];
-
   const reviewCount = notes.filter((n) => cleanText(n.ZNOTES_TEXT).trim()).length;
   const lastReadDate = nsDateToDate(lastVisitTs ?? latestTs);
   const readingStatus =
@@ -259,7 +244,7 @@ async function exportOneTopic(
     source: appVer.appName,
   });
 
-  const content = `${fm}\n\n${headLines.join("\n")}${body.join("\n").replace(/\n+$/, "")}\n`;
+  const content = renderDocument(fm, body);
   const changed = await writeIfChanged(state.vault, filePath, content);
   if (changed) state.written += 1;
   else state.unchanged += 1;

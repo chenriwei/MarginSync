@@ -7,6 +7,7 @@ import {
   cleanText,
   commentEqualsExcerpt,
   escapeMdHeader,
+  formatMarkdownTitle,
   renderNoteWeread,
   resolveDedup,
   splitCardLinks,
@@ -28,8 +29,8 @@ export function emitQuotePara(
   for (let i = 0; i < n; i++) {
     const out = escapeMdHeader(rawLines[i]);
     const isLast = i === n - 1;
-    const suffix = isLast && trailingLink ? `  ${trailingLink}` : " ";
-    lines.push(`>  ${out}${suffix}`);
+    const suffix = isLast && trailingLink ? `  ${trailingLink}` : "";
+    lines.push(`> ${out.trimEnd()}${suffix}`);
   }
   lines.push("");
 }
@@ -49,7 +50,7 @@ export function emitExtrasPara(
     if (!cleaned) continue;
     lines.push(`> [!quote]- 💬 来自《${ttitle}》的批注`);
     for (const ln of cleaned.split("\n")) {
-      lines.push(ln.trim() ? `> ${ln}` : "> ");
+      lines.push(ln.trim() ? `> ${ln}` : ">");
     }
     lines.push("");
   }
@@ -100,10 +101,10 @@ export function renderBookNodeWeread(
   let newChapterStack = chapterStack;
   const bl = backlink(note.ZNOTEID, page, ctx.urlScheme);
   if (headText) {
-    const hLevel = Math.max(2, Math.min(level + 1, 6));
-    lines.push(`${"#".repeat(hLevel)} ${escapeMdHeader(headText)}  ${bl}`);
+    const hLevel = Math.min(level, 6);
+    lines.push(`${"#".repeat(hLevel)} ${formatMarkdownTitle(headText)}  ${bl}`);
     lines.push("");
-    if (hLevel <= 3) newChapterStack = [...chapterStack, headText];
+    if (hLevel <= 2) newChapterStack = [...chapterStack, headText];
   }
 
   const hasNoHead = !headText && hasBody;
@@ -128,7 +129,7 @@ export function renderBookNodeWeread(
     const parts = comment.split("\n");
     for (let i = 0; i < parts.length; i++) {
       const suffix = hasNoHead && lastSlot === "comment" && i === parts.length - 1 ? `  ${bl}` : "";
-      lines.push(`> ${escapeMdHeader(parts[i])}${suffix}`);
+      lines.push(`> ${escapeMdHeader(parts[i])}${suffix}`.trimEnd());
     }
     lines.push("");
   }
@@ -148,7 +149,7 @@ export function renderBookNodeWeread(
   if (hasBody) stats.noteCount += 1;
 
   for (const child of node.children) {
-    renderBookNodeWeread(child, level + 1, lines, ctx, stats, extraPerNode, newChapterStack);
+    renderBookNodeWeread(child, headText ? level + 1 : level, lines, ctx, stats, extraPerNode, newChapterStack);
   }
 }
 

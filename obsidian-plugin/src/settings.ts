@@ -1,4 +1,3 @@
-import * as fs from "fs";
 import { App, FileSystemAdapter, Notice, PluginSettingTab, Setting, normalizePath } from "obsidian";
 import type MarginSyncPlugin from "./main";
 import { MarginDb, normalizeDatabasePath } from "./db";
@@ -23,7 +22,7 @@ export interface LastSyncSummary {
 }
 
 export interface MarginSyncSettings {
-  /** MarginNote 4 / 3 的 SQLite 数据库绝对路径（由用户在设置页填入）。 */
+  /** MarginNote 5 / 4 / 3 的 SQLite 数据库绝对路径（由用户在设置页填入）。 */
   databasePath: string;
   /** 输出在 vault 内的子目录（相对路径）。 */
   outputDir: string;
@@ -46,7 +45,7 @@ export interface MarginSyncSettings {
 export const DEFAULT_SETTINGS: MarginSyncSettings = {
   databasePath: "",
   outputDir: "MarginSync",
-  scope: "all",
+  scope: "books",
   bookExportMode: "by-book",
   folderGrouping: true,
   imageWidth: 0,
@@ -55,11 +54,11 @@ export const DEFAULT_SETTINGS: MarginSyncSettings = {
 };
 
 /**
- * macOS 上 MarginNote 4 / 3 沙盒数据库的常见位置。展示在帮助文本里方便用户复制。
+ * macOS 上 MarginNote 5 / 4 / 3 沙盒数据库的常见位置。展示在帮助文本里方便用户复制。
  * iOS 同步过来的副本路径不固定，让用户自己手动选。
  */
 export const COMMON_DB_PATHS = [
-  // MarginNote 4（macOS）
+  // MarginNote 5 / 4（macOS）
   "~/Library/Containers/QReader.MarginStudy.easy/Data/Library/Private Documents/MN4NotebookDatabase/0/MarginNotes.sqlite",
   // MarginNote 3（macOS）
   "~/Library/Containers/QReader.MarginStudy.RealPro/Data/Library/MarginNote Extensions/marginnote.extension.notedatabase/MarginNotes_default_3.0.sqlite",
@@ -85,7 +84,7 @@ export class MarginSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("MarginNote 数据库路径")
       .setDesc(
-        "MarginNote 3/4 的 MarginNotes.sqlite 绝对路径。注意：MarginNote 必须先关闭，否则插件可能读不到最新写入的笔记。"
+        "MarginNote 3/4/5 的 MarginNotes.sqlite 绝对路径。注意：MarginNote 必须先关闭，否则插件可能读不到最新写入的笔记。"
       )
       .addText((text) =>
         text
@@ -175,7 +174,7 @@ export class MarginSyncSettingTab extends PluginSettingTab {
     // ---- 同步范围 ----
     new Setting(containerEl)
       .setName("同步范围")
-      .setDesc("books = 仅 PDF/EPUB 阅读笔记本；mindmaps = 仅思维导图；all = 全部。")
+      .setDesc("默认仅导出书籍。选择“全部”可同时导出独立的思维导图。")
       .addDropdown((dd) =>
         dd
           .addOption("all", "全部")
@@ -320,13 +319,6 @@ export class MarginSyncSettingTab extends PluginSettingTab {
     const path = normalizeDatabasePath(this.plugin.settings.databasePath);
     if (!path) {
       new Notice("请先填写数据库路径。");
-      return;
-    }
-    if (!fs.existsSync(path)) {
-      new Notice(
-        `✗ 文件不存在：${path}\n请确认路径指向 MarginNotes.sqlite 文件本身（不是目录），且不要用引号包裹。`,
-        10000
-      );
       return;
     }
     try {

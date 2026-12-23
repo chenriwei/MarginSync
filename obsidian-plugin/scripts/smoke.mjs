@@ -131,7 +131,7 @@ const fm = render.renderFrontmatter({
   marginnote: `${ver.urlScheme}://notebook/${topic.ZTOPICID}`,
   source: ver.appName,
 });
-writeFileSync(out, `${fm}\n\n# ${topic.ZTITLE}\n\n# 高亮划线\n\n${body.join("\n")}\n`);
+writeFileSync(out, render.renderDocument(fm, body));
 console.log(`\n✓ 完整 sample 写入：${out}`);
 
 db.close();

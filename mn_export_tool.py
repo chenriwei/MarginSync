@@ -1,6 +1,6 @@
 """MarginNote → Obsidian 导出工具。
 
-把 MarginNote 3/4 本地数据库里的笔记本（书籍 / 思维导图）导出为
+把 MarginNote 3/4/5 本地数据库里的笔记本（书籍 / 思维导图）导出为
 Obsidian 友好的 Markdown 文件，输出风格参考 obsidian-weread-plugin。
 
 使用：
@@ -29,16 +29,27 @@ import sys
 import tempfile
 import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable
+
+from book_chapters import chapter_groups
+from mindmap_embeds import BlockIndex, BookBlocks
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-# Candidate database paths. The first one that exists wins. MN4 优先。
+# MarginNote 5.0.4 沿用 4 的容器、数据库目录和 URL scheme。
+def _modern_app_name() -> str:
+    for root in (Path("/Applications"), Path.home() / "Applications"):
+        if (root / "MarginNote 5.app" / "Contents" / "Info.plist").is_file():
+            return "MarginNote 5"
+    return "MarginNote 4"
+
+
 DB_CANDIDATES = [
     (
-        "MarginNote 4",
+        _modern_app_name(),
         "marginnote4app",
         os.path.expanduser(
             "~/Library/Containers/QReader.MarginStudy.easy/Data/Library/"
@@ -73,7 +84,7 @@ STUDY_SET_SUFFIX = "_StudySet"
 @dataclass
 class DBContext:
     conn: sqlite3.Connection
-    app_name: str          # MarginNote 3 / MarginNote 4
+    app_name: str          # MarginNote 3 / 4 / 5
     url_scheme: str        # marginnote3app / marginnote4app
     db_path: str
 
@@ -86,32 +97,61 @@ def _connect_readonly(path: str) -> sqlite3.Connection:
     运行时会漏数据，甚至读到不一致的页面），只在 ``mode=ro`` 打不开（受限
     shell / 未授权 TCC 无法访问 -shm）时兜底使用。
     """
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
+
+    def connect(suffix: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(uri + suffix, uri=True, isolation_level=None)
+        try:
+            conn.execute("BEGIN")
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            return conn
+        except sqlite3.Error:
+            conn.close()
+            raise
+
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-    except sqlite3.Error:
-        print("⚠️  无法以 WAL 只读模式打开数据库，退回 immutable 快照模式："
-              "MarginNote 运行中未落盘的笔记可能读不到，建议先退出 MarginNote 再导出。")
-        conn = sqlite3.connect(
-            f"file:{path}?mode=ro&immutable=1", uri=True, isolation_level=None
-        )
-    # 所有查询共享同一个快照，避免书单 / 笔记 / 图片来自 MarginNote 的不同时刻。
-    conn.execute("BEGIN")
-    return conn
+        return connect("")
+    except sqlite3.OperationalError:
+        conn = connect("&immutable=1")
+        print("⚠️  已使用 immutable 快照，未合并的 WAL 写入可能缺失，建议退出 MarginNote 后再导出。")
+        return conn
 
 
-def open_database() -> DBContext | None:
-    for app_name, url_scheme, path in DB_CANDIDATES:
-        if os.path.exists(path):
-            try:
-                conn = _connect_readonly(path)
-                conn.row_factory = sqlite3.Row
-                return DBContext(conn, app_name, url_scheme, path)
-            except Exception as exc:  # noqa: BLE001
-                print(f"⚠️  无法打开 {app_name} 数据库: {exc}")
-    print("❌ 没有找到 MarginNote 数据库，请确认 MarginNote 已经登录并打开过。")
-    print("   已尝试的路径：")
-    for app_name, _, path in DB_CANDIDATES:
+def open_database(db_path: str | None = None) -> DBContext | None:
+    candidates = DB_CANDIDATES
+    if db_path:
+        path = os.path.abspath(os.path.expanduser(db_path))
+        legacy = "marginstudy.realpro" in path.lower() or "marginnotes_default_3.0" in path.lower()
+        name, scheme, _ = DB_CANDIDATES[1 if legacy else 0]
+        candidates = [(name, scheme, path)]
+
+    for app_name, url_scheme, path in candidates:
+        # 直接以只读方式检查文件，避免 SQLite 把系统权限错误统一报为 CANTOPEN。
+        try:
+            with open(path, "rb"):
+                pass
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            print(f"❌ 无权读取 {app_name} 数据库：{path}（{exc.strerror}）")
+            print("   请检查 macOS「系统设置 → 隐私与安全性」中运行脚本的终端或 Codex 的文件访问权限，"
+                  "授权后重启对应应用。也可用 --db 指定可读的数据库副本。")
+            return None
+        except OSError as exc:
+            print(f"❌ 无法读取 {app_name} 数据库：{exc}")
+            return None
+
+        # 优先库存在但不可用时停止，避免改用旧库后清理当前版本的导出文件。
+        try:
+            conn = _connect_readonly(path)
+            conn.row_factory = sqlite3.Row
+            return DBContext(conn, app_name, url_scheme, path)
+        except sqlite3.Error as exc:
+            print(f"❌ 无法打开 {app_name} 数据库：{path}（{exc}）")
+            return None
+
+    print("❌ 未找到 MarginNote 数据库，请检查路径或用 --db 指定数据库文件。")
+    for app_name, _, path in candidates:
         print(f"   - {app_name}: {path}")
     return None
 
@@ -328,6 +368,10 @@ _HEADER_RE = re.compile(r"^(\s*)(#{1,6})(\s)")
 def escape_markdown_header(line: str) -> str:
     """把行首的 markdown 标题语法转义掉，避免被 Obsidian 当成标题。"""
     return _HEADER_RE.sub(r"\1\\\2\3", line)
+
+
+def format_markdown_title(title: str) -> str:
+    return escape_markdown_header(" ".join(title.splitlines()))
 
 
 # 抽取 ZNOTES_TEXT 里的 #tag 列表（行尾或独立行的 hashtag）。
@@ -699,7 +743,7 @@ class RenderOptions:
     keep_ai_nodes: bool = False
     image_dir_relative: str = "../assets"
     url_scheme: str = "marginnote4app"
-    heading_levels: int = 2  # L1->H2, L2->H3, 之后用列表
+    heading_levels: int = 2  # L1->H1, L2->H2, 之后用列表
     # 当根节点没有子树（典型如划线类书籍）时，是否把它们也渲染成列表项
     flat_roots_as_list: bool = True
     # 图片宽度。> 0 时输出 Obsidian 私有的 `![|N](path)` 写法限制显示宽度；
@@ -721,6 +765,8 @@ class RenderOptions:
     # 保留划线 quote"。渲染时若批注里某段的归一化字符串落在这个集合里，就
     # 把那段从 callout 中删掉；若整条 comment 被剥空则不再输出 callout。
     excerpt_norms_in_book: set[str] | None = None
+    block_index: BlockIndex | None = None
+    book_blocks: BookBlocks | None = None
 
 
 @dataclass
@@ -913,7 +959,7 @@ def _emit_comment(
     for i, raw in enumerate(parts):
         out = escape_markdown_header(raw) if raw.strip() else ""
         suffix = f"  {trailing_link}" if (trailing_link and i == n - 1) else ""
-        lines.append(f"{indent}> {out}{suffix}")
+        lines.append(f"{indent}> {out}{suffix}".rstrip())
 
 
 def _emit_image(
@@ -1004,7 +1050,7 @@ def render_node(
             excerpt_to_show = "\n".join(ex_lines[1:]).strip()
 
     if head_text:
-        head_text = escape_markdown_header(head_text)
+        head_text = format_markdown_title(head_text)
         if is_ai_answer:
             head_text = f"🤖 {head_text}"
 
@@ -1022,75 +1068,46 @@ def render_node(
         and level <= options.heading_levels
     )
 
+    bullet = None
     if use_heading:
-        heading_prefix = "#" * (level + 1)  # L1 -> H2
-        md_lines.append("")
-        md_lines.append(f"{heading_prefix} {head_text}  {backlink}")
-        md_lines.append("")
+        heading_prefix = "#" * min(level, 6)
+        if md_lines and md_lines[-1]:
+            md_lines.append("")
+        md_lines.extend([f"{heading_prefix} {head_text}  {backlink}", ""])
         body_indent = ""
-        if excerpt_to_show:
-            _emit_excerpt(excerpt_to_show, md_lines, body_indent)
-        if image_data:
-            _emit_image(note["ZNOTEID"], image_data, images_dir, options,
-                        md_lines, body_indent)
-            stats.image_count += 1
-        if comment:
-            _emit_comment(comment, md_lines, body_indent)
-        if card_link_ids:
-            _emit_card_links(card_link_ids, options, md_lines, body_indent,
-                             self_id=note["ZNOTEID"])
     else:
-        if force_list:
-            list_depth = level - 1
-        else:
-            list_depth = level - options.heading_levels - 1
-        list_indent = "  " * max(0, list_depth)
-        bullet = f"{list_indent}- "
-        body_indent = "  " * (max(0, list_depth) + 1)
-
+        depth = max(0, level - 1 if force_list else level - options.heading_levels - 1)
+        bullet = "  " * depth + "- "
+        body_indent = "  " * (depth + 1)
         if head_text:
-            # 有 title：list head 携带 backlink；body 各项原样输出
             md_lines.append(f"{bullet}**{head_text}**  {backlink}")
-            if excerpt_to_show:
-                _emit_excerpt(excerpt_to_show, md_lines, body_indent)
-            if image_data:
-                _emit_image(note["ZNOTEID"], image_data, images_dir, options,
-                            md_lines, body_indent)
-                stats.image_count += 1
-            if comment:
-                _emit_comment(comment, md_lines, body_indent)
-            if card_link_ids:
-                _emit_card_links(card_link_ids, options, md_lines, body_indent,
-                                 self_id=note["ZNOTEID"])
-        else:
-            # 无 title：list head 直接由"主体内容"承担；backlink 附在最后元素的最后一行末尾
-            slots: list[str] = []
-            if excerpt_to_show: slots.append("excerpt")
-            if image_data: slots.append("image")
-            if comment: slots.append("comment")
-            if card_link_ids: slots.append("cardlinks")
-            last = slots[-1] if slots else None
+            bullet = None
 
-            first_emitted = False
-            for slot in slots:
-                head_bullet = bullet if not first_emitted else None
-                tlink = backlink if slot == last else None
-                if slot == "excerpt":
-                    _emit_excerpt(excerpt_to_show, md_lines, body_indent,
-                                  trailing_link=tlink, bullet=head_bullet)
-                elif slot == "image":
-                    _emit_image(note["ZNOTEID"], image_data, images_dir, options,
-                                md_lines, body_indent,
-                                trailing_link=tlink, bullet=head_bullet)
-                    stats.image_count += 1
-                elif slot == "comment":
-                    _emit_comment(comment, md_lines, body_indent,
-                                  trailing_link=tlink, bullet=head_bullet)
-                elif slot == "cardlinks":
-                    _emit_card_links(card_link_ids, options, md_lines, body_indent,
-                                     self_id=note["ZNOTEID"],
-                                     trailing_link=tlink, bullet=head_bullet)
-                first_emitted = True
+    parts = [("excerpt", excerpt_to_show), ("image", image_data),
+             ("comment", comment), ("cardlinks", card_link_ids)]
+    parts = [(kind, value) for kind, value in parts if value]
+    for i, (kind, value) in enumerate(parts):
+        prefix = bullet if i == 0 else None
+        link = backlink if not head_text and i == len(parts) - 1 else None
+        target = None
+        if options.block_index and kind != "cardlinks":
+            target = options.block_index.lookup(note, kind, value)
+        if kind == "image":
+            stats.image_count += 1
+        if target:
+            embed, linked_id = target
+            suffix = f"  {link}" if link and linked_id != note["ZNOTEID"] else ""
+            md_lines.append(f"{prefix or body_indent}{embed}{suffix}")
+        elif kind == "excerpt":
+            _emit_excerpt(value, md_lines, body_indent, trailing_link=link, bullet=prefix)
+        elif kind == "image":
+            _emit_image(note["ZNOTEID"], value, images_dir, options, md_lines, body_indent,
+                        trailing_link=link, bullet=prefix)
+        elif kind == "comment":
+            _emit_comment(value, md_lines, body_indent, trailing_link=link, bullet=prefix)
+        else:
+            _emit_card_links(value, options, md_lines, body_indent, self_id=note["ZNOTEID"],
+                             trailing_link=link, bullet=prefix)
 
     stats.note_count += 1
 
@@ -1120,6 +1137,12 @@ def _yaml_escape(value: str) -> str:
         .replace("\t", "\\t")
     )
     return f'"{s}"'
+
+
+def render_document(frontmatter: str, lines: list[str]) -> str:
+    """正文紧接属性结束标记的下一行，保留首行列表缩进。"""
+    body = "\n".join(lines).strip("\n")
+    return f"{frontmatter}\n{body}\n" if body else frontmatter + "\n"
 
 
 def render_frontmatter(meta: dict[str, Any]) -> str:
@@ -1253,7 +1276,7 @@ def export_notebook(
     body_lines: list[str] = []
 
     # 启发式判断：如果根节点全是无子节点的叶子（典型于书籍划线），
-    # 且数量比较多，就用列表渲染，避免堆出几十个 H2。
+    # 且数量比较多，就用列表渲染，避免堆出几十个标题。
     flat_roots = (
         options.flat_roots_as_list
         and len(roots) >= 4
@@ -1343,6 +1366,7 @@ def export_notebook(
     frontmatter = render_frontmatter({
         "doc_type": "marginnote-export",
         "topicId": topic["ZTOPICID"],
+        "marginnote": f"{options.url_scheme}://notebook/{topic['ZTOPICID']}",
         "type": "mindmap" if is_mindmap else "book",
         "bookId": weread_meta.get("bookId"),
         "reviewCount": review_count,
@@ -1363,28 +1387,7 @@ def export_notebook(
         "source": ctx.app_name,
     })
 
-    abstract_lines = ["", f"# {title}", ""]
-    callout = ["> [!info]+ 笔记本元信息"]
-    callout.append(f"> - 类型：{'🧠 思维导图' if is_mindmap else '📖 书籍'}")
-    if book_titles:
-        callout.append(f"> - 关联书籍：{ '、'.join('《' + t + '》' for t in book_titles) }")
-    if authors:
-        callout.append(f"> - 作者：{ '、'.join(authors) }")
-    if created:
-        callout.append(f"> - 创建：{created}")
-    if last_visit:
-        callout.append(f"> - 最近访问：{last_visit}")
-    callout.append(f"> - 笔记数：{stats.note_count}（图片 {stats.image_count}）")
-    if stats.skipped_ai:
-        callout.append(f"> - 已过滤 AI 上下文 / 对话节点 {stats.skipped_ai} 个")
-    callout.append(f"> - MarginNote 链接：[在 {ctx.app_name} 中打开]"
-                    f"({options.url_scheme}://notebook/{topic['ZTOPICID']})")
-    abstract_lines.extend(callout)
-    abstract_lines.append("")
-    abstract_lines.append("## 📝 笔记内容")
-    abstract_lines.append("")
-
-    final = frontmatter + "\n" + "\n".join(abstract_lines + body_lines).rstrip() + "\n"
+    final = render_document(frontmatter, body_lines)
     changed = _write_if_changed(file_path, final)
 
     if changed:
@@ -1864,14 +1867,7 @@ def _walk_tree(nodes: list[TreeNode]):
 # ---------------------------------------------------------------------------
 # Weread 风格的段落渲染（仅用于 --by-book）
 # ---------------------------------------------------------------------------
-# 设计目标：跟 obsidian-weread-plugin 的 markdown 输出保持一致的可视化结构，
-# 让用户在同一个 Obsidian vault 里翻 weread 笔记和 MarginNote 笔记时拥有一致的
-# 阅读体验。weread 的关键特征：
-#   - 顶部 `# 元数据` + `> [!abstract] <书名>` callout
-#   - 主体 `# 高亮划线`，按章节 `## H2` / `### H3` 分组，每条原文是独立的 quote
-#     段落 `>  text ` —— 段落之间空一行
-#   - 末尾 `# 读书笔记`，把有评论的笔记单列一份，附带 `^block-id` Obsidian 块引用
-#
+# 书籍属性写入 frontmatter，按章节分组展示摘录和批注。
 # 这些 helper 与 list 风格的 `_emit_excerpt` 等并存，--by-book 模式下专走这条路；
 # 按 Topic / mindmap 模式仍然用旧的 list 渲染，保留树状层级密度。
 
@@ -1889,16 +1885,7 @@ def _emit_quote_para(
     block_id: str | None = None,
     trailing_link: str | None = None,
 ) -> None:
-    """weread 风格：一段原文渲染为独立 quote 段落，前 `>  ` 双空格、行尾空格保
-    留软换行的视觉密度。
-
-    关于 `^block-id`：Obsidian 的块引用锚点必须在行的最末尾才会被识别 + 隐藏，
-    一旦后面再跟其他文字（比如我们的 [p.X](url) backlink），它就成了普通字符
-    串显式渲染出来，又丑又没用。所以策略是：
-      - `# 高亮划线` 段不带 ^id（这一段每条原文都附 `[p.X](url)` backlink），
-        与 obsidian-weread-plugin 的实际格式一致；
-      - `# 读书笔记` 段每条评论最末尾才带 ^id 让 Obsidian 把它作为锚点隐藏。
-    """
+    """每条摘录单独引用，末尾优先放跳转链接，否则可放块锚点。"""
     raw_lines = [r for r in text.splitlines() if r.strip()]
     if not raw_lines:
         return
@@ -1913,8 +1900,8 @@ def _emit_quote_para(
             # 只有当不带 trailing_link 时才把 ^id 放在行尾——否则 Obsidian
             # 不会把它解析成块锚点。
             suffix_parts.append(f"^{block_id}")
-        suffix = ("  " + "  ".join(suffix_parts)) if suffix_parts else " "
-        lines.append(f">  {out}{suffix}")
+        suffix = ("  " + "  ".join(suffix_parts)) if suffix_parts else ""
+        lines.append(f"> {out.rstrip()}{suffix}")
     lines.append("")
 
 
@@ -2002,7 +1989,7 @@ def _emit_comment_para(
     for i, raw in enumerate(parts):
         out = escape_markdown_header(raw) if raw.strip() else ""
         suffix = f"  {trailing_link}" if (trailing_link and i == n - 1) else ""
-        lines.append(f"> {out}{suffix}")
+        lines.append(f"> {out}{suffix}".rstrip())
     lines.append("")
 
 
@@ -2059,7 +2046,7 @@ def _emit_extras_para(
             cleaned = _wrap_mn_urls(cleaned)
             lines.append(f"> [!quote]- 💬 来自《{ttitle}》的批注")
             for ln in cleaned.splitlines():
-                lines.append(f"> {ln}" if ln.strip() else "> ")
+                lines.append(f"> {ln}" if ln.strip() else ">")
             lines.append("")
         if card_ids:
             _emit_card_links_para(card_ids, options, lines, self_id=nid)
@@ -2074,6 +2061,26 @@ class _ReviewItem:
     comment: str
     page: int | None
     block_id: str
+
+
+def _emit_book_parts(note, lines, images_dir, options, excerpt, image, comment, card_ids, backlink):
+    """按独立 Markdown 块输出，嵌入时只复用实际写入书籍的部分。"""
+    parts = [("excerpt", excerpt), ("image", image), ("comment", comment), ("cardlinks", card_ids)]
+    parts = [(kind, value) for kind, value in parts if value]
+    for i, (kind, value) in enumerate(parts):
+        link = backlink if i == len(parts) - 1 else None
+        start = len(lines)
+        if kind == "excerpt":
+            _emit_quote_para(value, lines, trailing_link=link)
+        elif kind == "image":
+            _emit_image_para(note["ZNOTEID"], value, images_dir, options, lines, trailing_link=link)
+        elif kind == "comment":
+            _emit_comment_para(value, lines, trailing_link=link)
+        else:
+            _emit_card_links_para(value, options, lines, self_id=note["ZNOTEID"], trailing_link=link)
+            continue
+        if options.book_blocks and len(lines) > start:
+            options.book_blocks.anchor(note, kind, value, lines, link)
 
 
 def _render_book_node_weread(
@@ -2092,7 +2099,7 @@ def _render_book_node_weread(
 ) -> None:
     """weread 风格：把 mindmap 节点递归渲染成"H 标题 + 段落式 quote 块"。
 
-    - level 1 → H2，level 2 → H3 … 最深 H6
+    - level 1 → H1，level 2 → H2 … 最深 H6
     - 节点有 ZNOTETITLE 或被识别为"分组节点"（excerpt 第一行作为章节标题）时，
       给出 H 标题；其余纯叶子节点直接以 quote 段落呈现。
     - 有评论的节点会被收集进 reviews，最终在 `# 读书笔记` 段重新展开。
@@ -2146,7 +2153,7 @@ def _render_book_node_weread(
             excerpt_to_show = "\n".join(ex_lines[1:]).strip()
 
     if head_text:
-        head_text = escape_markdown_header(head_text)
+        head_text = format_markdown_title(head_text)
         if is_ai_answer:
             head_text = f"🤖 {head_text}"
 
@@ -2166,48 +2173,16 @@ def _render_book_node_weread(
 
     new_chapter_stack = chapter_stack
     if head_text:
-        h_level = max(2, min(level + 1, 6))
+        h_level = min(level, 6)
         lines.append(f"{'#' * h_level} {head_text}  {backlink}")
         lines.append("")
-        # 进入新章节：H2 / H3 都进入栈，便于评论段标注归属
-        new_chapter_stack = chapter_stack + [head_text] if h_level <= 3 else chapter_stack
+        # 进入新章节：前两级进入栈，便于评论段标注归属
+        new_chapter_stack = chapter_stack + [head_text] if h_level <= 2 else chapter_stack
 
-    # 段落主体：原文 → 图 → 我的批注 → 卡片关联 → 跨 topic 批注
-    # 不带 head_text 的纯叶子节点把 backlink + ^block-id 附在段落最末。
-    has_no_head_body = (not head_text) and has_body
-    last_slot: str | None = None
-    if has_no_head_body:
-        if card_link_ids:
-            last_slot = "cardlinks"
-        elif comment:
-            last_slot = "comment"
-        elif image_data:
-            last_slot = "image"
-        elif excerpt_to_show:
-            last_slot = "excerpt"
-
-    if excerpt_to_show:
-        _emit_quote_para(
-            excerpt_to_show, lines,
-            trailing_link=backlink if (has_no_head_body and last_slot == "excerpt") else None,
-        )
+    _emit_book_parts(note, lines, images_dir, options, excerpt_to_show, image_data,
+                     comment, card_link_ids, None if head_text else backlink)
     if image_data:
-        _emit_image_para(
-            note["ZNOTEID"], image_data, images_dir, options, lines,
-            trailing_link=backlink if (has_no_head_body and last_slot == "image") else None,
-        )
         stats.image_count += 1
-    if comment:
-        _emit_comment_para(
-            comment, lines,
-            trailing_link=backlink if (has_no_head_body and last_slot == "comment") else None,
-        )
-    if card_link_ids:
-        _emit_card_links_para(
-            card_link_ids, options, lines,
-            self_id=note["ZNOTEID"],
-            trailing_link=backlink if (has_no_head_body and last_slot == "cardlinks") else None,
-        )
 
     _emit_extras_para(node, extra_per_node, options, lines)
 
@@ -2227,7 +2202,7 @@ def _render_book_node_weread(
 
     for child in node.children:
         _render_book_node_weread(
-            child, level + 1, lines, images_dir, media_map, note_hash_map,
+            child, level + 1 if head_text else level, lines, images_dir, media_map, note_hash_map,
             options, stats, reviews, extra_per_node,
             chapter_stack=new_chapter_stack,
         )
@@ -2267,45 +2242,10 @@ def _render_flat_book_note_weread(
 
     if title_to_show:
         # 用户归纳的标题 → 加粗段落（不抢章节级 H 资源）
-        lines.append(f"**{escape_markdown_header(title_to_show)}**  {backlink}")
+        lines.append(f"**{format_markdown_title(title_to_show)}**  {backlink}")
         lines.append("")
-        if excerpt_to_show:
-            _emit_quote_para(excerpt_to_show, lines)
-        if image_data:
-            _emit_image_para(n["ZNOTEID"], image_data, images_dir, options, lines)
-        if comment:
-            _emit_comment_para(comment, lines)
-        if card_link_ids:
-            _emit_card_links_para(card_link_ids, options, lines, self_id=n["ZNOTEID"])
-    else:
-        # 决定 backlink 附在哪一段尾巴
-        slots: list[str] = []
-        if excerpt_to_show: slots.append("excerpt")
-        if image_data: slots.append("image")
-        if comment: slots.append("comment")
-        if card_link_ids: slots.append("cardlinks")
-        last = slots[-1] if slots else None
-        if excerpt_to_show:
-            _emit_quote_para(
-                excerpt_to_show, lines,
-                trailing_link=backlink if last == "excerpt" else None,
-            )
-        if image_data:
-            _emit_image_para(
-                n["ZNOTEID"], image_data, images_dir, options, lines,
-                trailing_link=backlink if last == "image" else None,
-            )
-        if comment:
-            _emit_comment_para(
-                comment, lines,
-                trailing_link=backlink if last == "comment" else None,
-            )
-        if card_link_ids:
-            _emit_card_links_para(
-                card_link_ids, options, lines,
-                self_id=n["ZNOTEID"],
-                trailing_link=backlink if last == "cardlinks" else None,
-            )
+    _emit_book_parts(n, lines, images_dir, options, excerpt_to_show, image_data,
+                     comment, card_link_ids, None if title_to_show else backlink)
 
     if comment.strip():
         reviews.append(_ReviewItem(
@@ -2598,9 +2538,7 @@ def export_book(
 ) -> ExportResult | None:
     """把一本书在所有 Topic 中产生的笔记聚合到一份 markdown，并尽量保留 mindmap 层级。
 
-    输出 weread-plugin 风格：frontmatter（doc_type=marginnote-highlights-reviews）
-    + `# 元数据` callout + `# 高亮划线`（按章节分组的 quote 段落） + `# 读书笔记`
-    （评论汇总 + Obsidian 块引用），便于和 obsidian-weread-plugin 的笔记并排阅读。
+    属性写入 frontmatter，摘录按章节分组，批注紧随原文。
 
     策略：
       1. 把所有 ZBOOKMD5=md5 的笔记按 Topic 分组；
@@ -2842,8 +2780,12 @@ def export_book(
         if len(norm) >= 12:
             excerpt_norms.add(norm)
 
+    blocks = None
+    if options.block_index:
+        rel = Path(file_path).relative_to(out_root).with_suffix("").as_posix()
+        blocks = BookBlocks(rel)
     book_options = dataclasses.replace(
-        options, image_dir_relative=image_rel, card_labels=card_labels,
+        options, book_blocks=blocks, image_dir_relative=image_rel, card_labels=card_labels,
         excerpt_norms_in_book=excerpt_norms,
     )
 
@@ -2890,35 +2832,78 @@ def export_book(
         except Exception:
             pass
 
-    # 8. 渲染主体：weread 风格（# 高亮划线 段）
+    # 8. 渲染主体：weread 风格
     stats = RenderStats()
     reviews: list[_ReviewItem] = []
     main_body: list[str] = []
 
-    is_flat_book = bool(roots) and all(not r.children for r in roots)
+    # 从未剪枝的行读取目录，实际参与分组的只有去重后保留的笔记。
+    sources = _fetch_book_sources(ctx, md5_list)
+    paths = {}
+    markers = {}
+    for key in md5_list:
+        info = sources.get(key, {})
+        paths[key] = _resolve_book_source_path(info.get("zpath"), info.get("zbookurl"), info.get("zfile"))
+        markers[key] = [(r["ZSTARTPAGE"], r["ZSTARTPOS"], r["ZNOTETITLE"])
+                        for r in rows if r["ZBOOKMD5"] == key and r["ZTYPE"] == 6]
+    by_id = {n["ZNOTEID"]: n for n in all_image_notes
+             if _has_real_content(n) and not is_ai_context_node(n)
+             and (options.keep_ai_nodes or not is_ai_answer_node(n))}
+    groups = chapter_groups(paths, markers, [
+        (n["ZBOOKMD5"], n["ZSTARTPAGE"], n["ZSTARTPOS"], nid) for nid, n in by_id.items()
+    ])
+    if groups:
+        grouped = {nid for _, _, ids in groups for nid in ids}
 
-    if is_flat_book:
-        last_page: int | None = None
-        for root in roots:
-            n = root.note
-            page = n["ZSTARTPAGE"]
-            if last_page is not None and page != last_page:
-                main_body.append("---")
-                main_body.append("")
-            last_page = page
-            _render_flat_book_note_weread(
-                n, main_body, assets_dir, image_cache, book_options, reviews,
-            )
+        def remaining(nodes: list[TreeNode]) -> list[TreeNode]:
+            # 已归章的父节点可能仍有未定位的子笔记。
+            kept = []
+            for node in nodes:
+                children = remaining(node.children)
+                if node.note["ZNOTEID"] in grouped:
+                    kept.extend(children)
+                elif children or _has_real_content(node.note):
+                    kept.append(TreeNode(note=node.note, children=children))
+            return kept
+
+        roots = remaining(roots)
+        standalone = [(topic, n) for topic, n in standalone if n["ZNOTEID"] not in grouped]
+
+    def emit_flat(n: sqlite3.Row, lines: list[str], chapter: str = "（未归章）") -> None:
+        start = len(lines)
+        _render_flat_book_note_weread(
+            n, lines, assets_dir, image_cache, book_options, reviews, chapter=chapter,
+        )
+        _emit_extras_para(TreeNode(note=n), extra_per_node, book_options, lines)
+        if len(lines) > start:
             stats.note_count += 1
             if n["ZNOTEID"] in image_cache:
                 stats.image_count += 1
-            _emit_extras_para(TreeNode(note=n), extra_per_node, book_options, main_body)
+
+    if roots and all(not r.children for r in roots):
+        last_page: int | None = None
+        for root in roots:
+            page = root.note["ZSTARTPAGE"]
+            if last_page is not None and page != last_page:
+                main_body.extend(["---", ""])
+            last_page = page
+            if not is_ai_context_node(root.note) and (options.keep_ai_nodes or not is_ai_answer_node(root.note)):
+                emit_flat(root.note, main_body)
     else:
         for root in roots:
             _render_book_node_weread(
                 root, 1, main_body, assets_dir, media_map, note_hash_map,
                 book_options, stats, reviews, extra_per_node,
             )
+
+    for level, heading, ids in groups:
+        section: list[str] = []
+        for nid in ids:
+            emit_flat(by_id[nid], section, heading)
+        if section:
+            if heading != title:
+                main_body.extend([f"{'#' * level} {format_markdown_title(heading)}", ""])
+            main_body.extend(section)
 
     # 9. standalone（其它 Topic 独有但和主结构对不上的笔记）：按 Topic 分一节，
     #    weread 风格段落输出
@@ -2929,7 +2914,7 @@ def export_book(
         for ttitle, r in standalone:
             by_other[ttitle].append(r)
         for ttitle in sorted(by_other.keys()):
-            standalone_body.append(f"## 📍 {ttitle}")
+            standalone_body.append(f"## 📍 {format_markdown_title(ttitle)}")
             standalone_body.append("")
             ns = sorted(
                 by_other[ttitle],
@@ -2945,7 +2930,7 @@ def export_book(
                     stats.image_count += 1
 
     # 10. 历史曾经渲染过 `# 读书笔记 / ### 划线评论` 段——把所有有批注的笔记
-    #     再单独罗列一份。但它跟 `# 高亮划线` 区里 `[!note]+ 💭 我的批注`
+    #     再单独罗列一份。但它跟正文里 `[!note]+ 💭 我的批注`
     #     callout 显示的是同一条信息，纯粹的视觉重复。已下线，只在 frontmatter
     #     `reviewCount` 字段里保留批注计数供索引/搜索。reviews 仍在收集，留作
     #     未来如果想做"按章节 dataview 聚合"等高级视图的 hook。
@@ -3008,22 +2993,10 @@ def export_book(
     fm["source"] = ctx.app_name
     frontmatter = render_frontmatter(fm)
 
-    # 12. 头部仅保留 H1 标题。原本的 `# 元数据 / > [!abstract] ...` callout
-    #     已下线 —— 它和 Obsidian 顶部"笔记属性"面板（frontmatter）展示的
-    #     信息完全重复，纯视觉冗余。MarginNote 跳回链接已挪到 frontmatter
-    #     `marginnote` 字段。
-    head_block: list[str] = []
-    head_block.append(f"# {title}")
-    head_block.append("")
-
-    # 13. 拼接 final
-    body_lines: list[str] = []
-    if any(l.strip() for l in main_body):
-        body_lines.append("# 高亮划线")
-        body_lines.append("")
-        body_lines.extend(main_body)
+    # 12. 正文直接从章节或摘录开始。
+    body_lines = main_body
     if standalone_body:
-        if body_lines:
+        if body_lines and body_lines[-1]:
             body_lines.append("")
         body_lines.append("# 其它 Topic 的补充笔记")
         body_lines.append("")
@@ -3032,7 +3005,7 @@ def export_book(
     # 13.5 防止生成"空导出"：MarginNote 里有时一本书的 ZBOOKNOTE 全是占位
     # （ZTYPE=6 目录节点 / 空 mindmap 容器），rows 不空但所有节点要么被
     # `_prune_empty_branches` 剪掉，要么被去重剥光，最终 body_lines 空着。
-    # 这种情况下不应该在 vault 里留个只有 frontmatter + H1 的空壳文件。
+    # 这种情况下不应该在 vault 里留个只有 frontmatter 的空壳文件。
     has_real_body = bool(body_lines) and stats.note_count > 0
     if not has_real_body:
         # 把刚才占位的 file_path 从本次运行的"已生成"集合里撤回，让它后续
@@ -3041,8 +3014,12 @@ def export_book(
             in_run_paths.discard(file_path)
         return None
 
-    final = frontmatter + "\n" + "\n".join(head_block + body_lines).rstrip() + "\n"
+    final = render_document(frontmatter, body_lines)
     changed = _write_if_changed(file_path, final)
+
+    if blocks and options.block_index:
+        for key, target in blocks.targets.items():
+            options.block_index.targets.setdefault(key, target)
 
     if changed:
         # 只在内容真有变化时打印日志，避免无变更的几百行噪音。
@@ -3092,7 +3069,7 @@ def _render_flat_book_note(
     body_indent = "  "
 
     if title_to_show:
-        body.append(f"{bullet}**{escape_markdown_header(title_to_show)}**  {backlink}")
+        body.append(f"{bullet}**{format_markdown_title(title_to_show)}**  {backlink}")
         if excerpt_to_show:
             _emit_excerpt(excerpt_to_show, body, body_indent)
         if image_data:
@@ -3139,6 +3116,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="MarginNote → Obsidian 导出工具")
     p.add_argument("--all", action="store_true", help="导出全部笔记本")
     p.add_argument("--id", dest="topic_id", help="按 ZTOPICID 导出单个笔记本")
+    p.add_argument("--db", help="指定 MarginNote SQLite 文件路径，跳过自动查找")
     p.add_argument("--out", default=OUTPUT_DIR, help=f"输出目录（默认 {OUTPUT_DIR}）")
     p.add_argument("--keep-ai", action="store_true", help="保留 AI 节点（默认过滤）")
     p.add_argument(
@@ -3163,8 +3141,12 @@ def parse_args() -> argparse.Namespace:
              " frontmatter 标记的文件；--id 与交互式挑选模式、或本次有导出失败时自动跳过清理。",
     )
     p.add_argument(
-        "--with-mindmaps", action="store_true",
+        "--with-mindmaps", action="store_true", default=None,
         help="--by-book 模式下额外按 Topic 导出思维导图到 MindMaps/（含不绑定书的自由脑图）。",
+    )
+    p.add_argument(
+        "--no-mindmaps", dest="with_mindmaps", action="store_false",
+        help="不额外导出思维导图（按书聚合时的默认行为）。",
     )
     scope = p.add_mutually_exclusive_group()
     scope.add_argument("--books-only", action="store_true",
@@ -3173,7 +3155,15 @@ def parse_args() -> argparse.Namespace:
                        help="只导出思维导图 Topic")
     scope.add_argument("--by-book", action="store_true",
                        help="按 PDF 聚合：把同一本书在所有 Topic 中的笔记合并到一份 markdown")
-    return p.parse_args()
+    p.add_argument("--embed-mindmaps", action="store_true",
+                   help="试用 Obsidian 块嵌入，需同时全量导出 Books 和 MindMaps")
+    args = p.parse_args()
+    # 保留试用命令的行为，显式 --no-mindmaps 仍与嵌入模式冲突。
+    if args.with_mindmaps is None:
+        args.with_mindmaps = args.embed_mindmaps
+    if args.embed_mindmaps and (not args.by_book or not args.with_mindmaps or args.topic_id):
+        p.error("--embed-mindmaps 需要 --by-book，不能搭配 --id 或 --no-mindmaps")
+    return args
 
 
 def _filter_by_scope(notebooks: list[sqlite3.Row], books_only: bool, mindmaps_only: bool) -> list[sqlite3.Row]:
@@ -3342,7 +3332,7 @@ def main() -> None:
     args = parse_args()
 
     print("📘 MarginNote → Obsidian 导出工具")
-    ctx = open_database()
+    ctx = open_database(args.db)
     if not ctx:
         sys.exit(1)
     print(f"   数据源：{ctx.app_name}")
@@ -3354,6 +3344,7 @@ def main() -> None:
     generated_paths: set[str] = set()
 
     options = RenderOptions(
+        block_index=BlockIndex() if args.embed_mindmaps else None,
         keep_ai_nodes=args.keep_ai,
         url_scheme=ctx.url_scheme,
         image_width=max(0, args.image_width),
@@ -3397,7 +3388,8 @@ def main() -> None:
     # ---- 模式 1：按书聚合 ----
     if args.by_book:
         books = list_books(ctx)
-        if not books:
+        include_mindmaps = args.with_mindmaps and not args.topic_id
+        if not books and not include_mindmaps:
             print("⚠️ 未发现任何书籍引用。")
             return
         # --by-book 模式下 --id 用作 ZBOOKMD5 过滤（导单本调试用）。支持单 md5 与
@@ -3427,14 +3419,16 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 print(f"   ⚠️ 《{meta['title']}》导出失败: {exc}")
-        prune_subdirs: tuple[str, ...] = ("Books",)
-        if args.with_mindmaps:
+        prune_subdirs: tuple[str, ...] = ("Books",) if books else ()
+        if include_mindmaps:
             mind_topics = _filter_by_scope(list_notebooks(ctx), False, True)
             print(f"\n思维导图：发现 {len(mind_topics)} 个，开始导出至 {out_root}")
             failures += _export_topics(mind_topics, all_results)
-            prune_subdirs = ("Books", "MindMaps")
+            if options.block_index:
+                print(f"   🔗 已嵌入 {options.block_index.embedded} 个书籍内容块")
+            prune_subdirs += ("MindMaps",)
         _summarize(
-            "个文件" if args.with_mindmaps else "本书",
+            "个文件" if include_mindmaps else "本书",
             all_results,
             () if args.topic_id else prune_subdirs,
             failures,

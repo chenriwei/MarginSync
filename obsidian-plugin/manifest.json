@@ -3,7 +3,7 @@
   "name": "MarginSync",
   "version": "0.3.3",
   "minAppVersion": "1.11.0",
-  "description": "Sync highlights and annotations from MarginNote 3/4 into your vault with incremental updates.",
+  "description": "Sync highlights and annotations from MarginNote 3/4/5 into your vault with incremental updates.",
   "author": "chenriwei",
   "authorUrl": "https://github.com/chenriwei/MarginSync",
   "isDesktopOnly": true

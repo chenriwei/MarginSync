@@ -1,6 +1,6 @@
 # MarginSync — Obsidian 插件
 
-把 MarginNote 3 / 4 的笔记（高亮划线、批注、思维导图、tag）同步到你的 Obsidian vault。
+把 MarginNote 3 / 4 / 5 的笔记（高亮划线、批注、思维导图、tag）同步到你的 Obsidian vault。
 样式对齐 [obsidian-weread-plugin](https://github.com/zhaohongxuan/obsidian-weread-plugin)。
 
 **平台要求：** macOS 桌面端 Obsidian ≥ 1.12（`isDesktopOnly`）。预编译 SQLite 模块目前包含 **darwin-arm64**（Apple Silicon）；Intel Mac 请用源码 `npm install` 或 Python CLI。
@@ -9,8 +9,9 @@
 
 - 直接读取本地 MarginNote SQLite，无需联网
 - weread 风格 Markdown（quote + `[!note]+ 💭 我的批注` callout）
+- 按书导出时使用原书 PDF 书签、EPUB 目录或 MarginNote 目录节点分组，仅显示有笔记的最近一级章节。需要系统 Python 3，无法读取目录时保留原有布局。
 - 增量同步（内容不变保留 mtime）+ 孤儿清理
-- 图片提取（MN3 inline + MN4 sidecar）
+- 图片提取（MN3 inline + MN4/5 sidecar）
 - 跨 note 批注去重、伪 HTML 转义、卡片关联、hashtag → frontmatter
 
 ## 安装
@@ -43,10 +44,10 @@ npm run build
 | **输出子目录** | vault 内相对路径，默认 `MarginSync` |
 | **书籍导出模式** | **按书聚合**（`--by-book`，推荐）或按 Topic |
 | **书架文件夹分组** | 按书聚合时，按 MarginNote 书架目录建 `Books/` 子文件夹 |
-| **同步范围** | 全部 / 仅书籍 / 仅思维导图 |
+| **同步范围** | 仅书籍（默认） / 全部 / 仅思维导图。升级时保留已保存的设置。 |
 | **孤儿清理** | 把本次未再生成的旧文件移入回收站；只处理同步范围内、带 MarginSync frontmatter 标记的文件，有导出失败时自动跳过 |
 
-**MarginNote 4 常见路径（设置页可点击复制）：**
+**MarginNote 5 / 4 常见路径（设置页可点击复制）：**
 
 ```
 ~/Library/Containers/QReader.MarginStudy.easy/Data/Library/Private Documents/MN4NotebookDatabase/0/MarginNotes.sqlite

@@ -61,7 +61,7 @@ export interface RenderStats {
 /** 渲染期间共享的常量与查找表。 */
 export interface RenderContext {
   urlScheme: "marginnote3app" | "marginnote4app";
-  appName: "MarginNote 3" | "MarginNote 4";
+  appName: "MarginNote 3" | "MarginNote 4" | "MarginNote 5";
   imageWidth: number; // 0 = 标准 markdown ![](path)，>0 = ![|N](path)
   /** 本书所有划线 excerpt 的归一化集合，用于跨 note 剥重复批注。 */
   excerptNorms: Set<string>;

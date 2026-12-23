@@ -9,7 +9,7 @@
  * - excerpt 跟 title 重复时不再渲染原文，避免双显示
  * - 跨 note 去重：批注里和别处独立划线一字不差的段落，从 callout 中剥掉，
  *   保留划线 quote
- * - weread 段落式 quote：每条原文独立成段 `>  text  [p.X](url)`，紧跟着的
+ * - weread 段落式 quote：每条原文独立成段 `> text  [p.X](url)`，紧跟着的
  *   `> [!note]+ 💭 我的批注` callout 显示用户批注
  */
 
@@ -26,8 +26,8 @@ const CJK_COMPAT_MAP: Record<string, string> = {
 
 /** 折叠 PDF 抽取里 CJK 字符之间的多余空格。 */
 function normalizePdfSpaces(text: string): string {
-  // 中文字符之间多空格 → 单空格；首尾空格保留
-  return text.replace(/([\u3000-\u9fff])\s+([\u3000-\u9fff])/g, "$1$2");
+  // 只清理行内空白，保留摘录和批注的换行。
+  return text.replace(/([\u3000-\u9fff])[ \t]+([\u3000-\u9fff])/g, "$1$2");
 }
 
 /** 移除 MarginNote 私有按钮标记 `$$button:...$$`。 */
@@ -190,6 +190,10 @@ export function backlink(noteId: string, page: number | null, urlScheme: string)
   return `[${label}](${url})`;
 }
 
+export function formatMarkdownTitle(title: string): string {
+  return escapeMdHeader(title.replace(/[\r\n]+/g, " "));
+}
+
 export function escapeMdHeader(line: string): string {
   // 行首 `#` + 空格 会被识别为标题 → 转义。
   return line.replace(/^(\s*)(#{1,6})(\s)/, "$1\\$2$3");
@@ -200,7 +204,7 @@ export function escapeMdHeader(line: string): string {
  *
  * 输出形态（典型）：
  *
- *   >  原文摘录文本  [p.X](marginnote4app://note/<id>)
+ *   > 原文摘录文本  [p.X](marginnote4app://note/<id>)
  *
  *   > [!note]+ 💭 我的批注
  *   > 用户写的批注内容
@@ -256,14 +260,14 @@ export function renderNoteWeread(
 
   // 标题（用户在 mindmap 上写的归纳）—— 加粗段落，行尾跟 backlink
   if (headText) {
-    lines.push(`**${escapeMdHeader(headText)}**  ${link}`);
+    lines.push(`**${formatMarkdownTitle(headText)}**  ${link}`);
     lines.push("");
   }
 
   if (excerpt) {
     const para = excerpt
       .split("\n")
-      .map((l) => `>  ${escapeMdHeader(l)}`)
+      .map((l) => `> ${escapeMdHeader(l)}`.trimEnd())
       .join("\n");
     const lastSuffix = trailing("excerpt");
     if (lastSuffix) {
@@ -290,7 +294,7 @@ export function renderNoteWeread(
     for (let i = 0; i < cl.length; i++) {
       const isLast = i === cl.length - 1;
       const suffix = isLast ? trailing("comment") : "";
-      lines.push(`> ${escapeMdHeader(cl[i])}${suffix}`);
+      lines.push(`> ${escapeMdHeader(cl[i])}${suffix}`.trimEnd());
     }
     lines.push("");
   }
@@ -329,6 +333,11 @@ function yamlQuote(value: string): string {
     .replace(/\n/g, "\\n")
     .replace(/\t/g, "\\t");
   return `"${s}"`;
+}
+
+export function renderDocument(frontmatter: string, lines: string[]): string {
+  const body = lines.join("\n").replace(/^\n+|\n+$/g, "");
+  return body ? `${frontmatter}\n${body}\n` : `${frontmatter}\n`;
 }
 
 /** 渲染 YAML frontmatter（保持和 Python 端 render_frontmatter 兼容的引号策略）。 */

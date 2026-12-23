@@ -1,6 +1,6 @@
 # MarginSync
 
-把 MarginNote 3 / 4 本地数据库里的笔记本（书籍 + 思维导图）同步到 Obsidian。
+把 MarginNote 3 / 4 / 5 本地数据库里的笔记本（书籍 + 思维导图）同步到 Obsidian。
 输出风格参考 [obsidian-weread-plugin](https://github.com/zhaohongxuan/obsidian-weread-plugin)，让 MarginNote 笔记可以无缝融入 Obsidian 知识库。
 
 License: [MIT](LICENSE)
@@ -45,7 +45,9 @@ python mn_export_tool.py --id 9BD54707-EBB7-4C52-80AB-7576CD189B23
 python mn_export_tool.py --all --out ~/Obsidian/MyVault/MarginNote --keep-ai
 ```
 
-工具会自动检测本地 MarginNote 3 / 4 的 SQLite 数据库；若两个版本都装了，优先使用 MN4。
+工具会自动检测本地 MarginNote 3 / 4 / 5 的 SQLite 数据库；优先使用 5 和 4 共用的数据库。只有该文件不存在时才查找 3 的数据库。
+
+`./run.sh` 和 `bash test.sh` 默认只按书聚合到 `Books/`。关联书籍的脑图摘录仍参与聚合，已有的 `MindMaps/` 文件不会更新或清理。需要同时导出独立脑图时加 `--with-mindmaps`。指定 `--id` 时只导出匹配的书籍。
 
 ### 三种导出模式怎么选
 
@@ -58,14 +60,23 @@ python mn_export_tool.py --all --out ~/Obsidian/MyVault/MarginNote --keep-ai
 
 `--by-book` 模式会读取 `ZBOOKMD5`，把同一本 PDF 在所有 Topic（无论是 Book 还是 MindMap）中产生的笔记合并到一份 markdown 里，并：
 
-- 选含层级笔记最多的 Topic 作为"主结构"，其它 Topic 上对同一段原文的额外批注会以可折叠 callout `[!quote]- 💬 来自《X》的批注` 注入到对应节点末尾；主结构里没有的，按页码扁平追加到末尾"补充"区；
+- 选含层级笔记最多的 Topic 作为"主结构"，其它 Topic 上对同一段原文的额外批注会以可折叠 callout `[!quote]- 💬 来自《X》的批注` 注入到对应节点末尾；主结构里没有的笔记也参与章节匹配，无法定位的补充笔记按 Topic 追加到末尾；
 - 用 `(ZBOOKMD5, ZSTARTPOS, normalized_excerpt)` 做跨 Topic 去重，仅在节点真的指向 PDF 同一段时才合并；
 - frontmatter 里 `sourceTopics` 列出该书涉及的所有 Topic、`primaryTopic` 标识主结构来源；
 - 自动跳过 MarginNote 从 PDF 大纲（outline）自动生成、用户没在上面挂任何笔记的占位节点（`ZTYPE=6` 仅有 title），避免把书的目录章节也当成笔记导出来。
 
+### 只显示有笔记的章节
+
+按书聚合时，`Books/` 下的笔记采用微信读书式章节分组。每条摘录只归到它所在的最近一级目录。同一节跨页只显示一次标题，无笔记的父级和兄弟章节省略。一级章用 `##`，二级节用 `###`，更深的目录最多用六级标题。可以直接在 Obsidian 大纲中导航。
+
+- PDF 使用 macOS PDFKit 读取书签，按页码和同页纵坐标定位。只有页码时优先取该页首个目录项。
+- EPUB 读取导航文档或 NCX，按阅读顺序、锚点和笔记所在的元素路径匹配。同一内容文件内无法细分时按文件起始章节归类。
+- 原书未下载或没有可读目录时，尝试使用 MarginNote 保存的目录节点。没有可用目录则保留原来的笔记层级或按页导出，不从正文猜测章节。
+- `MindMaps/` 仍按原始思维导图导出。CLI 使用同目录的 `book_chapters.py`，插件构建时会把该文件打包，运行时通过系统 Python 3 在本机解析。
+
 ### 输出格式：对齐 obsidian-weread-plugin
 
-`--by-book` 模式的 markdown 在结构和样式上完全对齐 [obsidian-weread-plugin](https://github.com/zhaohongxuan/obsidian-weread-plugin) 的导出风格，便于在同一个 vault 里和微信读书笔记并排阅读：
+`--by-book` 模式的 Markdown 参考 [obsidian-weread-plugin](https://github.com/zhaohongxuan/obsidian-weread-plugin) 的导出风格，便于在同一个 vault 里和微信读书笔记并排阅读：
 
 ```markdown
 ---
@@ -83,15 +94,11 @@ marginnote: "marginnote4app://notebook/<ZTOPICID>"   # 一键跳回 MarginNote
 tags: [...]
 source: "MarginNote 4"
 ---
-# 书名
+### 2.1 小节标题
 
-# 高亮划线
+> 原文摘录文本  [p.1](marginnote4app://note/<ZNOTEID>)
 
-## 章节标题  [p.X](url)
-
->  原文摘录文本  [p.1](marginnote4app://note/<ZNOTEID>)
-
->  下一段摘录  [p.2](url)
+> 下一段摘录  [p.2](url)
 
 > [!note]+ 💭 我的批注
 > 我写的批注内容
@@ -100,7 +107,7 @@ source: "MarginNote 4"
 要点：
 
 - frontmatter（顶部"笔记属性"面板）已包含书名、计数、来源、跳回链接等所有元信息，**不再额外渲染** `# 元数据 / > [!abstract] ...` callout，避免和 Obsidian 的属性面板视觉重复。
-- **`# 高亮划线`** 主体：每条原文是独立的 quote 段落 `>  text  [p.X](url)`，紧跟其后的 `[!note]+ 💭 我的批注` callout 就地展示该笔记的批注内容，方便上下文阅读。
+- 正文直接从章节或摘录开始，省去书名和高亮划线标题。每条原文是独立的引用段落 `> text  [p.X](url)`，紧跟其后的 `[!note]+ 💭 我的批注` callout 就地展示该笔记的批注内容，方便上下文阅读。
 - 批注与划线去重：当批注内容和某条独立划线一字不差时，**保留划线、删批注**（"原文是基础，批注是附加"）。批注里若混有部分重复 + 部分独有的段落，则只把重复段落剥掉、保留独有部分。
 - **`> [!quote]- 💬 来自《X》的批注`** callout 用于跨 Topic 在同一段原文上的额外批注（默认折叠）。
 
@@ -180,10 +187,18 @@ sort noteCount desc
 
 ## 数据源
 
-读取 MarginNote 4 的本地 SQLite 数据库（MN3 路径作 fallback）：
+MarginNote 5.0.4 沿用 4 的数据库目录和 `marginnote4app://` 跳转协议。脚本和插件通过系统或用户 Applications 目录中的 `MarginNote 5.app` 识别版本。两者共用以下路径。
 
 ```
 ~/Library/Containers/QReader.MarginStudy.easy/Data/Library/Private Documents/MN4NotebookDatabase/0/MarginNotes.sqlite
+```
+
+如果提示无权读取，请在 macOS 的「系统设置 → 隐私与安全性」里检查实际运行工具的应用（终端、Codex 或 Obsidian）是否允许访问，授权后重启对应应用。
+
+也可以退出 MarginNote 后复制数据库到可读目录，用 `--db` 指定副本。如果存在同名的 `-wal` 和图片附件目录，请一并复制。测试时使用独立的输出目录。
+
+```bash
+bash test.sh --db "$HOME/Downloads/MarginNotes.sqlite" --out ./MarginNote_Test --with-mindmaps
 ```
 
 涉及的主要表：
@@ -199,7 +214,7 @@ sort noteCount desc
 
 - 列出 `ZTOPIC` 中 `ZTITLE` 非空的全部笔记本，按 `ZLASTVISIT DESC` 排序（缺失时回退到 `ZDATE DESC`）。
 - 类型判定：`ZMINDLINKS` 非空 → 思维导图（`MindMaps/`）；否则 → 书籍（`Books/`）。
-- 通过 `ZTOPIC.ZBOOKLIST` 解析关联的书籍 SHA256 列表，再到 `ZBOOK.ZMD5LONG` 反查书名 / 作者，写入 frontmatter 与元信息 callout。
+- 通过 `ZTOPIC.ZBOOKLIST` 解析关联的书籍 SHA256 列表，再到 `ZBOOK.ZMD5LONG` 反查书名 / 作者，写入 frontmatter。
 
 ### 2. 笔记节点收集
 
@@ -242,14 +257,14 @@ sort noteCount desc
 
 每个保留下来的节点根据层级 `level` 渲染为：
 
-- L1 → `## 标题`，L2 → `### 标题`，L3 + → 列表项（每深一级缩进 2 空格）。
-- 一个特殊优化：如果根节点全是无子树的扁平叶子（典型于书籍划线），则直接降级为列表，不再堆几十个 H2。
+- L1 → `# 标题`，L2 → `## 标题`，L3 + → 列表项（每深一级缩进 2 空格）。
+- 一个特殊优化：如果根节点全是无子树的扁平叶子（典型于书籍划线），则直接降级为列表，不再堆几十个标题。
 
 冗余检测：`ZNOTETITLE` 与 `ZHIGHLIGHT_TEXT` 在去掉非字母数字后存在包含关系或 strip 后相等，则认为冗余，避免重复渲染。
 
 不同内容的呈现方式：
 
-- **标题**：用户在 MarginNote 写的 `ZNOTETITLE` 渲染为 H2/H3 或列表项的加粗文本。
+- **标题**：用户在 MarginNote 写的 `ZNOTETITLE` 渲染为 H1/H2 或列表项的加粗文本。
 - **摘录**：直接以普通 list item 文本呈现（不再 `> quote`）。这样大量纯摘录的章节在 Obsidian 中渲染密度紧凑，避免每行都触发 blockquote 的左竖条 + 内外边距导致页面整体被撑得很松散。原文身份的视觉区分由批注的 callout 卡片来承担，参见下条。
 - **评论**：渲染为 callout `> [!note]+ 💭 我的批注`，自带卡片背景，能与上一行的"原文摘录"形成清晰对比。
 - **卡片关联**：MarginNote "卡片关联跳转" 功能在 `ZNOTES_TEXT` 里写入的形如 `marginnote4app://note/<id>` 的链接，会被单独剥离出来渲染为 `[🔗 关联：<目标卡片标题/摘录前缀>](url)` 行，不再被错误地包成 `[!note]` callout 中的自指 URL。当目标卡片在本次导出范围内能找到 title/excerpt 时取用作 label，否则回退为 `[🔗 关联卡片]`。
@@ -303,7 +318,7 @@ noteCount: 12
 imageCount: 5
 created: "2024-05-13 10:52:48"
 lastVisit: "2024-05-17 11:24:27"
-exported: "2026-05-16 18:00:00"
+marginnote: "marginnote4app://notebook/<ZTOPICID>"
 tags:
   - "应用研发/分布式系统技术"   # 来自 MarginNote 主页书架打的分类（嵌套）
   - "..."                  # 用户在 ZNOTES_TEXT 中写的 #hashtag（最多 30 个）
@@ -311,23 +326,23 @@ source: "MarginNote 4"
 ---
 ```
 
-紧接 frontmatter 后是一个 `> [!info]+ 笔记本元信息` callout，含类型、关联书籍、作者、创建时间、最近访问、笔记/图片数量、跳回 MarginNote 的链接等。
+思维导图在 frontmatter 后直接展示节点。笔记本名称、关联书籍、统计信息和跳回 MarginNote 的链接保留在顶部属性中。
 
 ## Books / MindMaps 重叠关系
 
-MarginNote 中一段 PDF 划线可能同时存在于：
+开启 `--with-mindmaps` 时，`Books/` 会汇总多个 Topic 的笔记，`MindMaps/` 会单独还原每份脑图。因此同一条摘录可能在两处出现。
 
-1. 你最初新建的 **Book Topic**；
-2. 你后来从 Book 中"挑选 / 重组"得到的 **MindMap Topic**（节点会被复制成新 `ZNOTEID`，但 `ZBOOKMD5 + ZSTARTPOS` 不变）；
-3. 直接在某个 **MindMap 中打开 PDF 标注**——这种情况下原 PDF 没有独立的 Book Topic。
+### 试用 Obsidian 块嵌入（Python 脚本）
 
-因此这三种摘录关系在导出物里的表现：
+```bash
+bash test.sh --embed-mindmaps --out "./MarginNote_Exports/方案3试用"
+```
 
-- 「Book ∩ MindMap 都有」：同一段原文同时出现在 `Books/x.md` 和 `MindMaps/y.md`。
-- 「仅 Book 有」：那些划过线但没拖进任何 mindmap 的散落笔记。
-- 「仅 MindMap 有」：直接在 mindmap 中打开 PDF 标注的笔记，`Books/` 里完全找不到。
+在 Obsidian 中把上述输出目录作为独立仓库打开，进入 `MindMaps/` 的阅读视图。脑图通过 `![[Books/分类/书名#^mn-…]]` 显示原文，源文件只保留引用。书籍内的摘录、图片、批注分别使用稳定的块 ID。脑图保留分组标题、层级、关联链接和无法匹配的内容。
 
-需要"全部内容"必须 `--all`；只看精选 → `--mindmaps-only`；只看原始划线 → `--books-only`。
+- 先按书籍、笔记 ID、内容类型和内容匹配。不同 ID 还必须同时满足书籍、页码、起始位置和原文一致。图片按实际导出字节匹配。
+- 只引用本次成功导出的书籍。此选项需要同时全量导出书和脑图，不能搭配 `--id` 或 `--no-mindmaps`。
+- 试用库请与正式库隔离。同一目录中切换回普通导出或使用插件覆盖 Books 会移除块 ID，旧引用可能失效。自动生成的 Markdown 会在同步时更新，请将自己的编辑保存在单独的笔记中。
 
 ## 已知边界情况
 

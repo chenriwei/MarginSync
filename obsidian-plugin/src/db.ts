@@ -5,9 +5,7 @@
  * - 用 better-sqlite3（同步 API），在 Electron 主线程内直接打开数据库。
  *   插件已声明 `isDesktopOnly: true`，不需要兼容 iOS 沙盒环境。
  * - 数据库以只读模式打开，避免误改 MarginNote 数据。
- * - 通过 ZTOPIC.ZMINDLINKS（Map URL Scheme `marginnote3app` / `marginnote4app`）
- *   推断 App 版本与 URL Scheme：mindmaps 表里有就用 mindmap，否则用 book。
- *   实际上我们用一个简化策略——按文件名或父目录判断，找不到就默认 4。
+ * - MarginNote 5 沿用 4 的数据库目录和跳转协议。
  */
 
 import type Database from "better-sqlite3";
@@ -136,27 +134,20 @@ export function unwrapMediaData(buf: Buffer | null): Buffer | null {
 }
 
 export type AppVersion = {
-  appName: "MarginNote 3" | "MarginNote 4";
+  appName: "MarginNote 3" | "MarginNote 4" | "MarginNote 5";
   urlScheme: "marginnote3app" | "marginnote4app";
 };
 
-/**
- * 根据 sqlite 文件路径里的 Container 名推断 App 版本（macOS 沙盒约定）。
- *
- * MarginNote 4：QReader.MarginStudy.easy / MN4NotebookDatabase  → marginnote4app
- * MarginNote 3：QReader.MarginStudy.RealPro / MarginStudy（旧）   → marginnote3app
- *
- * 找不到匹配的兜底为 MarginNote 4，因为 4 是当前主流。
- */
+/** MarginNote 5 和 4 共用数据库路径，按本机安装的应用区分来源。 */
 export function detectAppVersion(dbPath: string): AppVersion {
   const lower = dbPath.toLowerCase();
-  if (lower.includes("mn4notebookdatabase") || lower.includes("marginstudy.easy")) {
-    return { appName: "MarginNote 4", urlScheme: "marginnote4app" };
-  }
-  if (lower.includes("marginstudy.realpro") || /marginnotes_default_3\.0/.test(lower)) {
+  if (lower.includes("marginstudy.realpro") || lower.includes("marginnotes_default_3.0")) {
     return { appName: "MarginNote 3", urlScheme: "marginnote3app" };
   }
-  return { appName: "MarginNote 4", urlScheme: "marginnote4app" };
+  const hasV5 = ["/Applications", path.join(os.homedir(), "Applications")].some(
+    (root) => fs.existsSync(path.join(root, "MarginNote 5.app", "Contents", "Info.plist"))
+  );
+  return { appName: hasV5 ? "MarginNote 5" : "MarginNote 4", urlScheme: "marginnote4app" };
 }
 
 /** ZBOOK 源文件定位信息（对应 weread cover 提取所需）。 */
@@ -174,6 +165,18 @@ export class MarginDb {
    */
   constructor(public readonly dbPath: string, pluginDir: string | null) {
     if (!dbPath) throw new Error("MarginSync: 数据库路径未配置");
+    try {
+      fs.closeSync(fs.openSync(dbPath, "r"));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        throw new Error(`数据库文件不存在，请确认路径指向 SQLite 文件：${dbPath}`);
+      }
+      if (code === "EPERM" || code === "EACCES") {
+        throw new Error(`Obsidian 无权读取 ${dbPath}，请检查系统隐私设置中的文件访问权限，授权后重启 Obsidian。`);
+      }
+      throw err;
+    }
     this.db = openMarginDatabase(pluginDir, dbPath);
     // 整轮同步共享一个读事务快照：MarginNote 运行时也在写库，不包事务的话
     // 书单 / 笔记 / 图片可能来自不同时刻，前后对不上。

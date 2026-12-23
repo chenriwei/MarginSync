@@ -14,6 +14,7 @@ const ctx = await esbuild.context({
   banner: { js: banner },
   entryPoints: ["src/main.ts"],
   bundle: true,
+  loader: { ".py": "text" },
   external: [
     "obsidian",
     "electron",
