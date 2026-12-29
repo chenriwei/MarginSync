@@ -96,7 +96,7 @@ export async function writeIfChanged(vault: Vault, path: string, content: string
 }
 
 // 本插件 / Python CLI 生成的 md 在 frontmatter 里都带 doc_type: "marginnote-…"。
-const MANAGED_MARKER_RE = /^doc_type:\s*"?marginnote-/m;
+const MANAGED_MARKER_RE = /^doc_type:[ \t]*"?marginnote-/;
 // assets 里由本工具生成的图片：<ZNOTEID>.<ext> 或 cover-<bookId>.<ext>（均以十六进制开头）。
 const MANAGED_ASSET_RE = /^(cover-)?[0-9A-Fa-f]{8}[0-9A-Za-z_-]*\.(png|jpg|gif|webp)$/;
 
@@ -107,9 +107,16 @@ async function isManagedMd(vault: Vault, file: TFile): Promise<boolean> {
   } catch {
     return false;
   }
-  if (!head.startsWith("---")) return false;
-  const end = head.indexOf("\n---", 3);
-  return MANAGED_MARKER_RE.test(end >= 0 ? head.slice(0, end) : head);
+  // 与 CLI 一致，分隔线后的示例或截断的属性不足以认定归属。
+  const [first, ...lines] = head.split(/\r?\n/);
+  if (first.trimEnd() !== "---") return false;
+  let marked = false;
+  for (const line of lines) {
+    if (line.trimEnd() === "---") return marked;
+    if (line.startsWith("```") || line.startsWith("~~~")) return false;
+    if (MANAGED_MARKER_RE.test(line)) marked = true;
+  }
+  return false;
 }
 
 function collectFiles(folder: TFolder, out: TFile[]): void {

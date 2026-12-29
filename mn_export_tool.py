@@ -3257,7 +3257,7 @@ def _atomic_write(path: str, data: bytes) -> None:
 
 
 # 本工具 / Obsidian 插件生成的 md 在 frontmatter 里都带 doc_type: "marginnote-…"。
-_MANAGED_MARKER_RE = re.compile(r'^doc_type:\s*"?marginnote-', re.M)
+_MANAGED_MARKER_RE = re.compile(r'^doc_type:[ \t]*"?marginnote-')
 
 
 def _is_managed_md(path: str) -> bool:
@@ -3267,11 +3267,19 @@ def _is_managed_md(path: str) -> bool:
             head = f.read(4096)
     except (OSError, UnicodeDecodeError):
         return False
-    if not head.startswith("---"):
+    # 只认文件开头完整的属性块。分隔线后的示例或截断的属性不足以认定归属。
+    lines = head.splitlines()
+    if not lines or lines[0].rstrip() != "---":
         return False
-    end = head.find("\n---", 3)
-    frontmatter = head[: end if end >= 0 else len(head)]
-    return bool(_MANAGED_MARKER_RE.search(frontmatter))
+    marked = False
+    for line in lines[1:]:
+        if line.rstrip() == "---":
+            return marked
+        if line.startswith(("```", "~~~")):
+            return False
+        if _MANAGED_MARKER_RE.match(line):
+            marked = True
+    return False
 
 
 def _list_existing_md(out_root: str, subdirs: Iterable[str]) -> set[str]:
@@ -3294,10 +3302,14 @@ def _prune_orphans(out_root: str, kept_files: set[str], subdirs: Iterable[str]) 
     这样可以同步 MarginNote 端的删除 / 改名 / 移目录操作，但**不会动**
     本次仍然存在的文件（mtime 保持原样）。只扫描本次导出范围对应的子目录，
     且只删带 ``doc_type: marginnote-*`` 标记的文件。assets/ 保留——图片孤儿
-    不影响渲染，避免反复 IO 大体积图片。同时把残留的 INDEX.md 也清掉。
+    不影响渲染，避免反复 IO 大体积图片。旧版 INDEX.md 也须带有导出标记。
     """
     subdirs = list(subdirs)
     existing = _list_existing_md(out_root, subdirs)
+    # 旧版索引也可能与用户手写的笔记同名，统一走下方的归属和保留检查。
+    legacy_index = os.path.join(out_root, "INDEX.md")
+    if os.path.isfile(legacy_index):
+        existing.add(legacy_index)
     orphans = existing - kept_files
     removed = 0
     for p in sorted(orphans):
@@ -3319,12 +3331,6 @@ def _prune_orphans(out_root: str, kept_files: set[str], subdirs: Iterable[str]) 
                     os.rmdir(root)
             except OSError:
                 pass
-    legacy_index = os.path.join(out_root, "INDEX.md")
-    if os.path.isfile(legacy_index):
-        try:
-            os.remove(legacy_index)
-        except OSError:
-            pass
     return removed
 
 
