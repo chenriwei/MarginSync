@@ -144,9 +144,9 @@ MarginNote_Exports/Books/
 - frontmatter 里的"时间戳"字段已经改成只反映内容真实更新时间：
   - `lastNoteUpdate`：取本书 / 本笔记本所有节点的最大 `ZNOTE_DATE` / `ZHIGHLIGHT_DATE`；
   - **去掉了**每次都变的 `exported: <运行时刻>`，避免它让"内容比对"永远 fail。
-- 收尾会做一次**孤儿清理**：本次未再生成、但 vault 里还有的旧 `.md`（以及残留的 `INDEX.md`）会被删掉，同步 MarginNote 端的删除 / 改名 / 移目录操作；变空的子目录也会被一并 `rmdir`。清理有三道保护：
+- 收尾会做一次**孤儿清理**：本次未再生成、但 vault 里还有的旧 `.md`（包括带导出标记的旧版 `INDEX.md`）会被删掉，同步 MarginNote 端的删除 / 改名 / 移目录操作；变空的子目录也会被一并 `rmdir`。清理有三道保护：
   - **只清理本次导出范围对应的子目录**：`--by-book` / `--books-only` → `Books/`，`--mindmaps-only` → `MindMaps/`，`--all`（或 `--by-book --with-mindmaps`）→ 两者；
-  - **只删带本工具 frontmatter 标记**（`doc_type: "marginnote-…"`）的文件，你手写放进去的 md 不会被动；
+  - **只删在文件开头完整的属性块中带本工具标记**（`doc_type: "marginnote-…"`）的文件，你手写放进去的 md 不会被动；
   - **本次有任何一本导出失败就整体跳过清理**，避免把失败那本上次的文件当孤儿删掉。
 - `assets/` 不清理 —— 图片以 `ZNOTEID` 命名稳定，孤儿图片不影响渲染。图片内容在 MarginNote 里被修改时会按字节比对后更新。
 - 所有写入都是"临时文件 + rename"的原子写，中途中断不会留下半截文件。
